@@ -1,0 +1,3 @@
+# Supabase CLI config. zLens uses Supabase only for PostgreSQL + Auth: there are NO Edge Functions.
+# The only thing you run with the CLI is `npx supabase db push` to apply supabase/migrations.
+project_id = "zlens"

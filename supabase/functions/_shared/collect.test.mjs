@@ -1,0 +1,15 @@
+import assert from "node:assert/strict";
+import { parsePayload, originHost, RateLimiter, countryFromHeaders } from "./collect.ts";
+const key = "zl_" + "a".repeat(32);
+const ok = parsePayload(JSON.stringify({ k: key, ctx: { vid: "v".repeat(12), sid: "s".repeat(12) }, events: [{ type: "pageview", id: "1" }, { type: "bogus" }] }));
+assert.equal(ok.kind, "events"); assert.equal(ok.events.length, 1);
+assert.equal(parsePayload("{bad").kind, "error");
+assert.equal(parsePayload(JSON.stringify({ k: "nope" })).kind, "error");
+assert.equal(parsePayload(JSON.stringify({ k: key, ctx: { vid: "v".repeat(12), sid: "s".repeat(12) }, events: Array(51).fill({ type: "click" }) })).kind, "error");
+assert.equal(parsePayload(JSON.stringify({ k: key, replay: { sid: "s".repeat(10), seq: 5, events: [{ type: 4, timestamp: 1 }] } })).kind, "replay");
+assert.equal(originHost("https://www.Example.com:8080", null), "www.example.com:8080");
+assert.equal(originHost("null", "http://localhost:5500/a"), "localhost:5500");
+assert.equal(originHost(null, null), null);
+const rl = new RateLimiter(3, 1000); assert.ok(rl.allow("a", 0) && rl.allow("a", 1) && rl.allow("a", 2)); assert.ok(!rl.allow("a", 3)); assert.ok(rl.allow("a", 2000));
+assert.equal(countryFromHeaders(new Headers({ "cf-ipcountry": "in" })), "IN");
+console.log("collect.ts helper tests passed");

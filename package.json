@@ -1,0 +1,14 @@
+{
+  "name": "zlens",
+  "version": "1.0.0",
+  "private": true,
+  "description": "zLens - multi-website analytics platform (React + FastAPI + Supabase PostgreSQL)",
+  "scripts": {
+    "install:web": "npm --prefix web install",
+    "dev": "npm --prefix web run dev",
+    "build": "npm --prefix web run build",
+    "demo": "npx --yes http-server demo-website -p 5500 -c-1",
+    "typecheck": "npm --prefix web run typecheck"
+  },
+  "type": "module"
+}

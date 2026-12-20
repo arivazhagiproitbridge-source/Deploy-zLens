@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>SPA demo | Demo Academy</title><link rel="stylesheet" href="style.css"><script src="config.js"></script></head>
+<body><header><strong>Demo Academy</strong><a href="index.html">Home</a></header><main>
+<h1>Single-page-app demo</h1><p>These buttons change the URL with history.pushState - zLens should record each as a page view without a reload.</p>
+<button class="btn" id="spa-a">Go to /spa/one</button><button class="btn" id="spa-b">Go to /spa/two</button><div id="view" class="card">View: start</div></main>
+<script>
+function go(p){history.pushState({}, "", p);document.title="SPA "+p;document.getElementById("view").textContent="View: "+p}
+document.getElementById("spa-a").onclick=function(){go("/spa/one")};document.getElementById("spa-b").onclick=function(){go("/spa/two")};
+</script></body></html>

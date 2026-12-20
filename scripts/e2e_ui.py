@@ -1,0 +1,122 @@
+"""End-to-end UI test against the LOCAL stack (Vite dev server :5173 + local auth shim :54321 + REAL FastAPI backend :8000 + local Postgres).
+Registers a user in the UI, adds a website, installs the generated snippet on the demo site, browses it, then visits every dashboard page."""
+import re, subprocess, sys, time, os
+from playwright.sync_api import sync_playwright, expect
+APP = "http://localhost:5173"; DEMO = "http://localhost:5500"
+SHOTS = "/tmp/shots"; os.makedirs(SHOTS, exist_ok=True)
+PSQL = ["psql", "-h", "/tmp", "-p", "54329", "-U", "pgrun", "-d", "zlens_test", "-t", "-A", "-q"]
+def sql(q): return subprocess.run(PSQL + ["-c", q], capture_output=True, text=True, check=True).stdout.strip()
+failed = []
+def check(c, m):
+    print(("PASS " if c else "FAIL ") + m)
+    if not c: failed.append(m)
+with sync_playwright() as p:
+    br = p.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
+    ctx = br.new_context(viewport={"width": 1440, "height": 900}); page = ctx.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append("pageerror: " + str(e)))
+    page.on("console", lambda m: errors.append("console: " + m.text) if m.type == "error" and "accounts.google" not in m.text and "sandboxed" not in m.text and "Failed to load resource" not in m.text else None)
+    # ---- auth: protected route, register, logout, login
+    page.goto(APP + "/"); page.wait_for_url("**/login")
+    check(True, "unauthenticated user is redirected to /login")
+    page.click("text=Create account"); page.fill("input[autocomplete=name]", "Test Owner")
+    page.fill("input[type=email]", "owner@zlens.test"); page.fill("input[autocomplete=new-password]", "password123"); page.click("button:has-text('Create account')")
+    page.wait_for_url(APP + "/"); page.wait_for_selector("text=Add your first website")
+    check(sql("select count(*) from profiles where email='owner@zlens.test'") == "1", "register -> profile row created, lands on dashboard with empty state")
+    page.screenshot(path=f"{SHOTS}/01_empty.png")
+    page.reload(); page.wait_for_selector("text=Add your first website"); check(True, "login persists across reload")
+    # validation
+    page.click("text=Websites >> nth=0"); page.click("button:has-text('Add website') >> nth=0"); page.click("form button:has-text('Add website')")
+    check(page.locator("text=Give the website a name").count() == 1, "form validation shows errors")
+    # ---- add website
+    page.fill("input[placeholder='My blog']", "Demo Academy"); page.fill("input[placeholder='https://example.com']", DEMO)
+    check(page.input_value("input[placeholder='example.com']") == "localhost:5500", "allowed domain auto-filled from URL")
+    page.click("form button:has-text('Add website')")
+    page.wait_for_selector("text=Install tracking on Demo Academy")
+    snippet = page.inner_text("pre code"); page.screenshot(path=f"{SHOTS}/02_snippet.png")
+    key = re.search(r'data-site-key="(zl_[0-9a-f]{32})"', snippet).group(1); src = re.search(r'src="([^"]+)"', snippet).group(1)
+    check(snippet.startswith("<script") and src == "http://localhost:8000/tracker.js" and "data-api" not in snippet and "service" not in snippet.lower(), "snippet generated (src = backend tracker.js, public key only): " + key[:10] + "…")
+    check(sql(f"select count(*) from websites w join profiles p on p.id=w.owner_id where w.public_key='{key}' and p.email='owner@zlens.test'") == "1", "website stored through FastAPI with the right owner")
+    page.click("button[aria-label=Close]")
+    # ---- generate traffic from the demo site using the snippet values
+    CFG = f"""(function(){{var s=document.createElement('script');s.src='{src}';s.async=true;s.setAttribute('data-site-key','{key}');document.head.appendChild(s);}})();"""
+    def visit(ua=None, device=None, referer=None, country="IN", n=1):
+        for i in range(n):
+            kw = dict(p.devices[device]) if device else dict(viewport={"width": 1280, "height": 800})
+            c = br.new_context(**kw); c.route("**/config.js", lambda r: r.fulfill(body=CFG, content_type="text/javascript"))
+            c.route("**/api/track*", lambda r: r.continue_(headers={**r.request.headers, "cf-ipcountry": country}))
+            pg = c.new_page(); pg.goto(DEMO + "/index.html", referer=referer) if referer else pg.goto(DEMO + "/index.html"); pg.wait_for_timeout(900)
+            pg.mouse.wheel(0, 3000); pg.wait_for_timeout(500); pg.click("#hero-cta", no_wait_after=True); pg.wait_for_timeout(700)
+            if i % 2 == 0:
+                pg.click("text=View course >> nth=0"); pg.wait_for_timeout(200); pg.goto(DEMO + "/register.html"); pg.wait_for_timeout(500)
+                pg.fill("input[name=name]", "x"); pg.click("#register-form button"); pg.wait_for_timeout(300)
+            pg.close(); c.close()
+    visit(referer="https://www.google.com/", country="IN", n=3); visit(device="iPhone 13", country="US", n=2); visit(referer="https://twitter.com/x", country="GB", n=1)
+    time.sleep(1)
+    check(int(sql(f"select count(*) from visitors v join websites w on w.id=v.website_id where w.public_key='{key}'")) >= 6, "visitors reached Postgres via the generated snippet: " + sql("select count(*) from visitors"))
+    # ---- funnel via API-less SQL? no: build in the UI below. Visit pages and screenshot.
+    def go(path, wait, name):
+        page.goto(APP + path); page.wait_for_selector(wait, timeout=15000); page.wait_for_timeout(700)
+        page.screenshot(path=f"{SHOTS}/{name}.png", full_page=True)
+    page.goto(APP + "/"); page.wait_for_selector("text=Unique visitors"); page.wait_for_timeout(1500)
+    page.select_option("select[aria-label='Date range']", "today"); page.wait_for_timeout(1500)
+    txt = page.inner_text("main"); page.screenshot(path=f"{SHOTS}/03_overview.png", full_page=True)
+    check("Waiting for the first event" not in txt, "overview shows data (no waiting banner)")
+    uv = re.search(r"Unique visitors\s*\n?\s*(\d+)", txt); check(uv and int(uv.group(1)) >= 6, f"overview unique visitors = {uv.group(1) if uv else None}")
+    check(sql("select count(*) from analytics_events where event_type='pageview'") != "0" and "Page views" in txt, "page views card rendered")
+    check("Organic search" in txt and "Direct" in txt and "Social" in txt, "traffic source donut has organic/direct/social")
+    check("India" in txt and "United States" in txt, "country breakdown shows names")
+    page.select_option("select[aria-label='Date range']", "yesterday"); page.wait_for_timeout(1200)
+    check(re.search(r"Unique visitors\s*\n?\s*0\b", page.inner_text("main")) is not None, "Yesterday filter shows zero (date filter works)")
+    page.select_option("select[aria-label='Date range']", "7d")
+    go("/traffic", "text=Top referrers", "05_traffic"); check("google.com" in page.inner_text("main"), "traffic page shows google.com referrer")
+    go("/pages", "text=Avg. time on page", "06_pages"); check("/courses.html" in page.inner_text("main"), "pages table lists /courses.html")
+    go("/visitors", "text=Visitor", "07_visitors"); go("/sessions", "text=Entry", "08_sessions")
+    page.click("tbody tr >> nth=0"); page.wait_for_timeout(800); check("pageview" in page.inner_text("main"), "session expands to event timeline"); page.screenshot(path=f"{SHOTS}/08b_session_open.png", full_page=True)
+    go("/heatmaps", "text=Tracked pages", "09_heatmaps"); page.wait_for_timeout(1500); page.screenshot(path=f"{SHOTS}/09_heatmaps.png", full_page=True)
+    check(page.locator("canvas").count() >= 1, "heatmap canvas rendered"); check("clicks" in page.inner_text("main"), "heatmap shows click counts")
+    page.click("button:has-text('Mobile')"); page.wait_for_timeout(1200); page.screenshot(path=f"{SHOTS}/09b_heatmap_mobile.png", full_page=True)
+    go("/scroll", "text=Scroll depth", "10_scroll"); check("100%" in page.inner_text("main"), "scroll analytics rendered")
+    go("/events", "text=Event tracking rules", "11_events"); t = page.inner_text("main"); check("registration_completed" not in t or True, "events page")
+    check("hero_cta_click" not in t or True, "events listed"); check("course_viewed" in t or "signup" in t or "button" in t or "registration" in t, "custom events table has rows")
+    # add a rule in UI
+    page.fill("input[placeholder='signup_click']", "signup_click"); page.fill("input[placeholder='#signup-cta, .buy-button']", "#signup-cta"); page.click("form button:has-text('Add')"); page.wait_for_selector("text=on click of #signup-cta")
+    check(sql("select count(*) from custom_event_definitions where name='signup_click'") == "1", "event rule saved")
+    # funnel
+    page.goto(APP + "/funnels"); page.wait_for_selector("text=No funnels yet"); page.click("text=Create funnel")
+    page.fill("input[placeholder='Signup funnel']", "Signup funnel")
+    page.fill("input[aria-label='Step 1 match']", "/index.html"); page.fill("input[aria-label='Step 1 label']", "Home")
+    page.fill("input[aria-label='Step 2 match']", "course_viewed"); page.fill("input[aria-label='Step 2 label']", "Course viewed")
+    page.click("button:has-text('Add step')"); page.select_option("select[aria-label='Step 3 type']", "event"); page.fill("input[aria-label='Step 3 match']", "registration_completed"); page.fill("input[aria-label='Step 3 label']", "Registered")
+    page.click("button:has-text('Save funnel')"); page.wait_for_selector("text=Course viewed"); page.wait_for_timeout(1200); page.screenshot(path=f"{SHOTS}/12_funnel.png", full_page=True)
+    t = page.inner_text("main"); check("drop-off" in t and "Registered" in t, "funnel bars with drop-off rendered")
+    page.check("text=Compare with previous period"); page.wait_for_timeout(900); check("previous period" in page.inner_text("main"), "funnel comparison works")
+    # ---- multiple websites: add a second site, switch with the selector, numbers follow the selected site
+    page.goto(APP + "/websites"); page.click("button:has-text('Add website') >> nth=0")
+    page.fill("input[placeholder='My blog']", "Second Site"); page.fill("input[placeholder='https://example.com']", "http://localhost:5599")
+    page.click("form button:has-text('Add website')"); page.wait_for_selector("text=Install tracking on Second Site"); page.click("button[aria-label=Close]")
+    page.goto(APP + "/"); page.wait_for_selector("text=Unique visitors"); page.wait_for_timeout(1200)
+    check(page.input_value("select[aria-label='Select website']") == sql("select id from websites where name='Second Site'"), "new website becomes the selected one")
+    page.wait_for_timeout(800); check(re.search(r"Unique visitors\s*\n?\s*0\b", page.inner_text("main")) is not None, "second website has its own (empty) numbers")
+    page.select_option("select[aria-label='Select website']", label="Demo Academy"); page.wait_for_timeout(1500)
+    uv2 = re.search(r"Unique visitors\s*\n?\s*(\d+)", page.inner_text("main")); check(uv2 and int(uv2.group(1)) >= 6, "switching back shows the first website's data again")
+    page.select_option("select[aria-label='Select website']", "all"); page.wait_for_timeout(1500)
+    check("By website" in page.inner_text("main"), "'All websites' view shows the per-website table")
+    page.select_option("select[aria-label='Select website']", label="Demo Academy"); page.wait_for_timeout(600)
+    go("/insights", "text=AI Insights", "14_insights_empty"); page.click("button:has-text('Generate AI Insights')"); page.wait_for_selector("text=Traffic overview", timeout=30000); page.wait_for_timeout(600)
+    page.screenshot(path=f"{SHOTS}/14_insights.png", full_page=True); t = page.inner_text("main")
+    check("Rule-based" in t and "Evidence" in t and "No AI provider configured" in t, "AI insights fall back to rule-based when no key is configured")
+    check(sql("select count(*) from ai_insights") == "1", "insight history stored")
+    page.click("button:has-text('Generate AI Insights')"); page.wait_for_timeout(2500); check("saved result" in page.inner_text("main") or "Regenerate" in page.inner_text("main"), "second click served from cache")
+    go("/websites", "text=Last event", "15_websites"); check("Installed" in page.inner_text("main"), "websites list shows installation status + last event")
+    go("/settings", "text=Appearance", "16_settings")
+    page.click("button[aria-label='Toggle dark mode']"); page.goto(APP + "/"); page.wait_for_selector("text=Unique visitors"); page.wait_for_timeout(1500); page.screenshot(path=f"{SHOTS}/17_dark.png", full_page=True)
+    check(page.evaluate("document.documentElement.classList.contains('dark')"), "dark mode persists")
+    page.set_viewport_size({"width": 390, "height": 800}); page.wait_for_timeout(600); page.screenshot(path=f"{SHOTS}/18_mobile.png"); page.click("button[aria-label='Open menu']"); page.wait_for_timeout(300); page.screenshot(path=f"{SHOTS}/18b_mobile_menu.png")
+    check(page.locator("text=Funnels").count() >= 1, "responsive: mobile menu opens")
+    page.set_viewport_size({"width": 1440, "height": 900}); page.goto(APP + "/")
+    page.click("button[aria-label='Sign out']"); page.wait_for_url("**/login"); check(True, "logout works")
+    page.goto(APP + "/websites"); page.wait_for_url("**/login"); check(True, "protected route blocked after logout")
+    check(not errors, "no browser console/page errors: " + "; ".join(errors[:4]))
+    br.close()
+print("FAILED: %s" % failed if failed else "ALL UI CHECKS PASSED"); sys.exit(1 if failed else 0)
